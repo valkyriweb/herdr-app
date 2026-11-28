@@ -1578,9 +1578,14 @@ impl AppWindow {
         }
         // Every tab's terminals stay attached (only visible ones are drawn): tab
         // switches are instant and kitty images survive, which a repaint can't bring back.
+        // Except on another machine, when `keep_hidden_remote_attached` is off: each
+        // attached remote terminal streams its output over that machine's one line, so
+        // dozens of hidden ones starve requests queued behind them (typing, exec).
+        let keep_remote = crate::settings::get().keep_hidden_remote_attached;
         for c in self.model.tabs() {
             for n in c.root.terminals() {
                 if let Some(a) = n.terminal()
+                    && (keep_remote || !a.contains('/'))
                     && !terms.iter().any(|(id, _)| *id == n.id)
                 {
                     terms.push((n.id.clone(), a.to_owned()));

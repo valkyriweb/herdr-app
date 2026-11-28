@@ -407,6 +407,11 @@ pub struct Person {
     /// A draggable scroll position thumb at a terminal pane's right edge.
     #[serde(skip_serializing_if = "is_true")]
     pub pane_scrollbars: bool,
+    /// Keep terminals on other machines attached while their tab is hidden: tab
+    /// switches are instant, but every hidden remote terminal streams over the
+    /// machine's one line. Off, only shown remote terminals stream.
+    #[serde(skip_serializing_if = "is_true")]
+    pub keep_hidden_remote_attached: bool,
     /// Minimum terminal text contrast ratio; 1 leaves program colors unchanged.
     pub minimum_contrast: f32,
     /// macOS Option sends Alt shortcuts, or follows the keyboard layout.
@@ -476,6 +481,7 @@ impl Default for Person {
             clipboard_write: true,
             copy_on_select: true,
             pane_scrollbars: true,
+            keep_hidden_remote_attached: true,
             minimum_contrast: 1.0,
             option_as_alt: OptionAsAlt::Auto,
             appearance: Appearance::System,
@@ -518,6 +524,7 @@ pub struct Settings {
     pub colors: BTreeMap<String, String>,
     /// A draggable scroll position thumb at a terminal pane's right edge.
     pub pane_scrollbars: bool,
+    pub keep_hidden_remote_attached: bool,
     /// Space between a terminal's edge and its text, in px: [x, y].
     pub terminal_padding: [f32; 2],
     /// 0..1: below 1, what's behind a terminal shows through.
@@ -568,6 +575,7 @@ impl Default for Settings {
             dark: true,
             colors: BTreeMap::new(),
             pane_scrollbars: true,
+            keep_hidden_remote_attached: true,
             terminal_padding: [10.0, 6.0],
             terminal_opacity: 1.0,
             clipboard_write: true,
@@ -612,6 +620,7 @@ impl Settings {
             dark,
             colors,
             pane_scrollbars: person.pane_scrollbars,
+            keep_hidden_remote_attached: person.keep_hidden_remote_attached,
             terminal_padding: look.terminal_padding.unwrap_or(d.terminal_padding),
             terminal_opacity: look.terminal_opacity.unwrap_or(1.0).clamp(0.0, 1.0),
             sounds: person.sounds.clone(),
@@ -1061,6 +1070,15 @@ mod tests {
             assert_eq!(serde_json::to_value(person).unwrap()["minimum_contrast"], serde_json::json!(ratio));
             assert_eq!(settings.problems().is_empty(), (1.0..=21.0).contains(&ratio));
         }
+    }
+
+    #[test]
+    fn hidden_remote_terminals_stay_attached_unless_turned_off() {
+        let default: Person = serde_json::from_str("{}").unwrap();
+        assert!(default.keep_hidden_remote_attached);
+        let off: Person = serde_json::from_str(r#"{"keep_hidden_remote_attached":false}"#).unwrap();
+        assert!(!Settings::compose(&off, &crate::layout::Look::default(), true).keep_hidden_remote_attached);
+        assert_eq!(serde_json::to_value(off).unwrap()["keep_hidden_remote_attached"], false);
     }
 
     #[test]
