@@ -2284,16 +2284,27 @@ impl AppWindow {
             .filter_map(|(a, r)| {
                 let machine = a.split_once('/').map(|(m, _)| m);
                 if !self.documents.get(machine.unwrap_or("")).is_some_and(|s| s.available) { return None; }
-                let labels = r.get("labels")?;
-                let space = labels.get("herdr.space")?.as_str().filter(|s| !s.is_empty())?;
-                let tab = labels.get("herdr.tab").and_then(Value::as_str).filter(|s| !s.is_empty());
-                Some((a.clone(), crate::mirror::qualify(space, machine), tab.map(|t| crate::mirror::qualify(t, machine))))
+                let space = crate::mirror::qualify(labeled_space(r)?, machine);
+                if self.has_attach_tab(&space, a) { return None; }
+                let tab = r.pointer("/labels/herdr.tab").and_then(Value::as_str).filter(|s| !s.is_empty());
+                Some((a.clone(), space, tab.map(|t| crate::mirror::qualify(t, machine))))
             }).collect::<Vec<_>>();
         orphans.sort();
         for (addr, space, tab) in orphans {
             self.start_adoption(addr, space, tab, window, cx);
         }
         false
+    }
+
+    /// An older launch might already show this terminal through `hc attach`.
+    /// Compare bare ids on the same machine only; don't infer targets from shell source.
+    fn has_attach_tab(&self, space: &str, addr: &str) -> bool {
+        let (machine, id) = addr.split_once('/').map_or((None, addr), |(m, t)| (Some(m), t));
+        self.model.space(space).is_some_and(|space| space.tabs.iter().flat_map(|t| t.root.terminals())
+            .filter_map(|n| n.terminal())
+            .filter(|a| a.split_once('/').map(|(m, _)| m) == machine)
+            .filter_map(|a| running_argv(self.live.get(a)?.as_object()?)?.as_array())
+            .any(|argv| hc_attach_target(argv.iter().map(|a| a.as_str().unwrap_or_default())) == Some(id)))
     }
 
     fn start_adoption(&mut self, addr: String, space: String, tab: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -2305,19 +2316,20 @@ impl AppWindow {
             let ready = cx.background_executor().spawn(async move {
                 let record = core.call("terminal.get", json!({"terminal":address}))?;
                 let machine = address.split_once('/').map(|(m, _)| m);
-                if !adoptable(&record, &wanted_space, wanted_tab.as_deref(), machine) { return Ok(false); }
+                if !adoptable(&record, &wanted_space, wanted_tab.as_deref(), machine) { return Ok(None); }
                 if record["keep"].as_bool() != Some(true) {
                     core.call("terminal.keep", json!({"terminal":address,"keep":true}))?;
                 }
-                anyhow::Ok(true)
+                anyhow::Ok(Some(record["name"].as_str().unwrap_or_default().trim().to_owned()))
             }).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.changing_terminals.remove(&addr);
                 if generation != this.core_generation || this.draining { return; }
-                if matches!(ready, Ok(true)) && this.model.pane_of(&addr).is_none()
+                if let Ok(Some(name)) = ready
+                    && this.model.pane_of(&addr).is_none() && !this.has_attach_tab(&space, &addr)
                     && this.require_document(addr.split_once('/').map(|(m, _)| m)).is_ok()
                 {
-                    this.adopt(&addr, &space, tab.as_deref());
+                    this.adopt(&addr, &space, tab.as_deref(), &name);
                     this.sync(window, cx);
                     this.flush_documents(false, window, cx);
                 }
@@ -2326,14 +2338,12 @@ impl AppWindow {
     }
 
     /// Puts a live terminal where its labels say, without changing what's
-    /// shown. A space or tab the app doesn't know is made under the label's
-    /// id, unnamed (called Herdr's way).
-    fn adopt(&mut self, addr: &str, space: &str, ctx: Option<&str>) {
+    /// shown. A new tab uses the terminal's name; an existing tab keeps its own.
+    fn adopt(&mut self, addr: &str, space: &str, ctx: Option<&str>, name: &str) {
         let machine = addr.split_once('/').map(|(m, _)| m.to_owned());
         let pane = self.model.fresh_id_on("p", machine.as_deref());
         let ctx_id = ctx.map(str::to_owned).unwrap_or_else(|| self.model.fresh_id_on("tb", machine.as_deref()));
-        // Found by its labels: no names, so they're called Herdr's way.
-        let new_ctx = Tab::new(&ctx_id, "", &pane, addr);
+        let new_ctx = Tab::new(&ctx_id, name, &pane, addr);
         if self.model.space(space).is_none() {
             // Its live folder may not be read yet: the core's record has it.
             let rec = self.live.get(addr);
@@ -2611,11 +2621,34 @@ impl AppWindow {
         let follow = folder.is_none();
         let folder = folder.unwrap_or_else(|| self.folder_for(&space));
         let on = self.machine_of(&space);
+        if task.is_none_or(|t| t.trim().is_empty())
+            && let Some(target) = argv.as_deref().and_then(|a| hc_attach_target(a.iter().map(String::as_str)))
+        {
+            self.check_attach_tab(&space, on.as_deref(), target)?;
+        }
         let (ctx, pane) = (self.model.fresh_id_on("tb", on.as_deref()), self.model.fresh_id_on("p", on.as_deref()));
         let size = self.initial_size(&Tab::new(&ctx, "", &pane, "").root, &pane, window);
         let (addr, _) = self.spawn(Self::agent_argv(argv.clone(), task, on.as_deref()).or(argv), true, folder, follow, &space, &ctx, on.as_deref(), size, window)?;
         self.add_new_tab(&space, Tab::new(&ctx, name.trim(), &pane, &addr), focus);
         Ok(json!({ "space": space, "tab": ctx, "terminal": addr }))
+    }
+
+    /// Check the attach target before launching a wrapper. Core may not have
+    /// delivered the target's creation/label event to this window yet.
+    fn check_attach_tab(&self, space: &str, machine: Option<&str>, target: &str) -> Result<(), String> {
+        let addr = crate::mirror::qualify(target, machine);
+        let shown_here = self.model.pane_of(&addr).and_then(|p| self.model.space_of(&p)).is_some_and(|s| s.id == space);
+        let labeled_here = if shown_here { false } else {
+            match self.core.call_timeout("terminal.get", json!({"terminal":addr}), Duration::from_secs(2)) {
+                Ok(r) => r["state"] == "live" && labeled_space(&r) == Some(crate::mirror::local(space, machine)),
+                Err(e) if crate::hc::error_kind(&e) == Some("not_found") => false,
+                Err(e) => return Err(format!("cannot check attach target {target:?}: {e:#}")),
+            }
+        };
+        if shown_here || labeled_here {
+            return Err(format!("terminal {target:?} is already shown or set to auto-adopt in this space; use its tab instead of hc attach"));
+        }
+        Ok(())
     }
 
     /// Adds a new tab to its space and shows it, or (focus false) leaves what is shown as it is.
@@ -5237,14 +5270,25 @@ fn running_argv(rec: &serde_json::Map<String, Value>) -> Option<&Value> {
     rec.get("foreground").and_then(|f| f.get("argv")).filter(|a| a.as_array().is_some_and(|a| !a.is_empty())).or_else(|| rec.get("argv"))
 }
 
+/// Recognize `hc attach <id>` as argv, not arbitrary aliases, options, or shell text.
+fn hc_attach_target<'a>(mut argv: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let program = argv.next()?.rsplit(['/', '\\']).next()?;
+    if !matches!(program, "hc" | "hc.exe") || argv.next()? != "attach" { return None; }
+    let target = argv.next()?;
+    (argv.next().is_none() && !target.is_empty() && !target.starts_with('-') && !target.contains('/')).then_some(target)
+}
+
+fn labeled_space(record: &Value) -> Option<&str> {
+    record.pointer("/labels/herdr.space").and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
 /// Whether the core's record still puts a terminal in this space and tab and
 /// it still runs. A listing taken just before it ended still shows it running,
 /// and labels outlive the program: putting it back would show a dead pane.
 fn adoptable(record: &Value, space: &str, tab: Option<&str>, machine: Option<&str>) -> bool {
-    let label = record.pointer("/labels/herdr.space").and_then(Value::as_str);
     let labeled_tab = record.pointer("/labels/herdr.tab").and_then(Value::as_str).filter(|s| !s.is_empty());
     record["state"] == "live"
-        && label == Some(crate::mirror::local(space, machine))
+        && labeled_space(record) == Some(crate::mirror::local(space, machine))
         && labeled_tab == tab.map(|t| crate::mirror::local(t, machine))
 }
 
@@ -6905,6 +6949,110 @@ mod tests {
         cx.update(|window, cx| view.update(cx, |this, cx| {
             assert!(this.focused_path(window, cx).contains("pane"));
         }));
+    }
+
+    fn adoption_window(cx: &mut gpui::TestAppContext) -> (gpui::Entity<super::AppWindow>, &mut gpui::VisualTestContext, serde_json::Value, std::sync::mpsc::Receiver<serde_json::Value>) {
+        use serde_json::json;
+        let terminal = json!({"address":"t3yc", "state":"live", "keep":true, "name":"d90-agent", "labels":{"herdr.space":"sp1"}});
+        let (core, runs) = crate::hc::answering_with_terminals([("t3yc".into(), terminal.clone())].into());
+        let (view, cx) = open_window_on(cx, core, "board", "", json!({
+            "id":"main", "type":"block", "content":{"tab":"active"}
+        }));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.documents.entry(String::new()).or_default().available = true;
+            this.model.add_space("sp1", "d90-agent", "", crate::model::Tab::new("tb1", "", "p1", "t1"));
+            this.sync(window, cx);
+        }));
+        (view, cx, terminal, runs)
+    }
+
+    #[test]
+    fn adoption_uses_the_terminal_name() {
+        in_own_process("adoption_of_named_terminal");
+    }
+
+    #[gpui::test]
+    fn adoption_of_named_terminal(cx: &mut gpui::TestAppContext) {
+        if !running_alone("adoption_of_named_terminal") { return; }
+        let (view, cx, terminal, _) = adoption_window(cx);
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.terminals_listed(serde_json::json!({"terminals":[{"address":"t1"}, terminal]}), window, cx);
+        }));
+        cx.run_until_parked();
+        view.update(cx, |this, _| {
+            let space = this.model.space("sp1").unwrap();
+            assert_eq!(space.tabs.len(), 2);
+            let pane = this.model.pane_of("t3yc").unwrap();
+            let tab = this.model.tab_of(&pane).unwrap();
+            assert_eq!(crate::model::Model::tab_name(space, tab), "d90-agent");
+        });
+    }
+
+    #[test]
+    fn adoption_skips_a_terminal_already_represented_by_hc_attach() {
+        in_own_process("adoption_with_attach_tab");
+    }
+
+    #[gpui::test]
+    fn adoption_with_attach_tab(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("adoption_with_attach_tab") { return; }
+        let (view, cx, terminal, _) = adoption_window(cx);
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.model.add_tab("sp1", crate::model::Tab::new("tb2", "d90-agent", "p2", "t3yd"));
+            this.terminals_listed(json!({"terminals":[{"address":"t1"}, &terminal, {
+                "address":"t3yd", "state":"live", "argv":["sh", "-ic", "..."],
+                "foreground":{"argv":["/usr/local/bin/hc", "attach", "t3yc"]},
+            }]}), window, cx);
+        }));
+        cx.run_until_parked();
+        view.update(cx, |this, _| {
+            assert_eq!(this.model.space("sp1").unwrap().tabs.len(), 2, "only the shell and the attach tab should exist");
+            assert!(this.model.pane_of("t3yc").is_none());
+            assert!(this.model.pane_of("t3yd").is_some());
+        });
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.terminals_listed(json!({"terminals":[{"address":"t1"}, terminal, {
+                "address":"t3yd", "state":"live", "foreground":{"argv":["sh"]},
+            }]}), window, cx);
+        }));
+        cx.run_until_parked();
+        assert!(view.update(cx, |this, _| this.model.pane_of("t3yc").is_some()), "adopt after the wrapper detaches");
+    }
+
+    #[test]
+    fn adoption_blocks_the_redundant_attach_command_even_before_the_listing() {
+        in_own_process("adoption_before_listing");
+    }
+
+    #[gpui::test]
+    fn adoption_before_listing(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("adoption_before_listing") { return; }
+        let (view, cx, terminal, runs) = adoption_window(cx);
+        let start_attach = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.run_as("tab.new", json!({"space":"sp1", "name":"d90-agent", "argv":["hc", "attach", "t3yc"]}), false, window, cx)
+        }));
+        let before = start_attach(cx);
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.terminals_listed(json!({"terminals":[{"address":"t1"}, terminal]}), window, cx);
+        }));
+        cx.run_until_parked();
+        view.update(cx, |this, _| {
+            assert_eq!(this.model.space("sp1").unwrap().tabs.len(), 2, "the attach command must not create a third tab: {before}");
+            assert!(this.model.pane_of("t3yc").is_some());
+        });
+        let after = start_attach(cx);
+        for result in [before, after] {
+            assert!(result["error"].as_str().is_some_and(|e| e.contains("auto-adopt")), "{result}");
+        }
+        assert!(runs.try_iter().next().is_none(), "an attach wrapper must not be launched");
+        let other_space = cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.model.add_space("sp2", "other space", "", crate::model::Tab::new("tb2", "", "p2", "t2"));
+            this.run_as("tab.new", json!({"space":"sp2", "argv":["hc", "attach", "t3yc"]}), false, window, cx)
+        }));
+        assert!(other_space["terminal"].is_string(), "another space is allowed: {other_space}");
+        assert!(runs.try_iter().next().is_some());
     }
 
     #[test]

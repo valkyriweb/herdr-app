@@ -115,12 +115,12 @@ terminal was created, not that its program started correctly. If it exits
 with a nonzero code within two seconds, the window shows an error toast with
 the exit code and last output lines.
 
-A terminal started with hc opts into the window with `herdr.space=<id>`.
-`herdr.tab=<id>` chooses its tab; without it, Herdr creates a tab in that space.
-Unlabeled workers stay hidden. Do not add labels just to run a background
-worker. Use app commands when the
-user wants to see a new tab or split, hc for orchestration that need not change
-the screen.
+For a visible launch, either run the program directly with `tab.new --argv`
+or start it with `hc run --name <name> --label herdr.space=<id>`. Herdr adopts
+the latter into a new tab using its terminal name if set. `herdr.tab=<id>`
+chooses a specific tab without renaming an existing one. Verify placement with
+`herdr-app ls`; do not also open an `hc attach <id>` tab in the same space.
+Unlabeled workers stay hidden. Do not add labels just to run a background worker.
 
 ## Customize layouts, keys, or mods
 
