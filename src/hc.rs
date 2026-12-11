@@ -588,6 +588,11 @@ pub fn offline() -> Arc<Core> {
 /// whose argv it passes on to `runs`; anything else with `{}`.
 #[cfg(test)]
 pub fn answering() -> (Arc<Core>, mpsc::Receiver<Value>) {
+    answering_with_terminals(HashMap::new())
+}
+
+#[cfg(test)]
+pub fn answering_with_terminals(terminals: HashMap<String, Value>) -> (Arc<Core>, mpsc::Receiver<Value>) {
     let (writer, frames) = mpsc::channel::<Vec<u8>>();
     let (runs_tx, runs) = mpsc::channel();
     let (lost_tx, lost) = async_channel::bounded(1);
@@ -600,6 +605,8 @@ pub fn answering() -> (Arc<Core>, mpsc::Receiver<Value>) {
             let result = if req["method"] == "terminal.run" {
                 let _ = runs_tx.send(req["params"]["argv"].clone());
                 json!({ "address": format!("t{}", 100 + n) })
+            } else if req["method"] == "terminal.get" {
+                req["params"]["terminal"].as_str().and_then(|t| terminals.get(t)).cloned().unwrap_or_else(|| json!({}))
             } else {
                 json!({})
             };

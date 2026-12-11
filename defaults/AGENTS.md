@@ -146,7 +146,11 @@ the highlighted line shows where it will land.
   When a core change is needed, `terminal.keep` / `terminal.park` acknowledge
   with `pending: true`, then apply after the machine replies; failures show a toast.
   Normal quit waits for pending terminal changes and layout writes; remote waits are bounded.
-  An id Herdr doesn't know becomes a new space or tab (unnamed: Herdr's names).
+  An id Herdr doesn't know becomes a new space or tab. A new adopted tab
+  uses the terminal's `hc run --name` if set, otherwise its tab number.
+  Launch the program with `tab.new {argv, name}` **or** label it for adoption,
+  not both: `tab.new` refuses a plain `hc attach <id>` for a terminal that is
+  shown in or labeled for the same space.
   Terminals without the labels (another app's) stay out of Herdr's
   screens, and so do other machines' terminals, unless Herdr started them
   for a space on that machine.
