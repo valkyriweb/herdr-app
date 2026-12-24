@@ -298,6 +298,20 @@ fn track_mouse_button(buttons: &mut Vec<MouseButton>, action: GhosttyMouseAction
     true
 }
 
+/// A pane can disappear while the core is still answering its attach request.
+struct PendingAttach {
+    core: Arc<Core>,
+    attached: Option<crate::hc::Attached>,
+}
+
+impl Drop for PendingAttach {
+    fn drop(&mut self) {
+        if let Some(attached) = &self.attached {
+            self.core.detach(attached.channel);
+        }
+    }
+}
+
 impl TerminalView {
     /// Waits for pane layout before replay, bounded so an unpainted view still attaches.
     pub fn attach(core: Arc<Core>, address: String, size_hint: (u16, u16), cx: &mut Context<Self>) -> Self {
@@ -423,8 +437,13 @@ impl TerminalView {
                 let facts = display_update(&mut g.told_display, &vt::theme(), cell).unwrap();
                 (g.vt.cols, g.vt.rows, facts)
             }) else { return };
-            let attached = cx.background_executor().spawn(async move { core.attach(&address, cols, rows, facts) }).await;
-            let Ok(Some(rx)) = this.update(cx, |this, cx| this.attached(attached, (cols, rows), cx)) else {
+            let pending = cx.background_executor().spawn(async move {
+                core.attach(&address, cols, rows, facts)
+                    .map(|attached| PendingAttach { core, attached: Some(attached) })
+            }).await;
+            let Ok(Some(rx)) = this.update(cx, |this, cx| {
+                this.attached(pending.map(|mut p| p.attached.take().unwrap()), (cols, rows), cx)
+            }) else {
                 return;
             };
             // Keep the first history paint together; live output gets the shorter budget.

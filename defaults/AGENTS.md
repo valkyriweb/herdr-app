@@ -737,6 +737,10 @@ What's about the user, never a look:
 - `core`: the herdr-core binary to use, when it isn't where Herdr looks
   (PATH, the login shell's PATH, `~/.local/bin`, Homebrew, mise, Nix,
   cargo). Read at start.
+- `keep_hidden_remote_attached` defaults to `true`. Set it to `false` to stop
+  hidden remote tabs streaming over SSH. Their programs keep running; showing
+  a tab attaches it again, but inline terminal images may not survive. Local
+  tabs and remote terminals shown elsewhere in the layout stay attached.
 - `worktrees`: `{ "directory": "~/Developer/worktrees" }` sets where the shipped
   New worktree dialog creates checkouts: `<directory>/<repo>/<branch>` (branch
   slashes become dashes). Default: `~/.herdr/worktrees`. Use an absolute path or

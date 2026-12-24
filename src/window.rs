@@ -955,6 +955,7 @@ impl AppWindow {
     fn reload_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let s_time = mtime(&settings::path());
         if s_time.is_none() || s_time != self.watched.settings {
+            let keep_remote = self.person.keep_hidden_remote_attached;
             let loaded = settings::load_person();
             crate::telemetry::set_setting(settings::telemetry_setting(&loaded));
             match loaded {
@@ -966,6 +967,9 @@ impl AppWindow {
             }
             self.watched.settings = mtime(&settings::path());
             self.apply_look(window, cx);
+            if keep_remote != self.person.keep_hidden_remote_attached && !self.model.spaces.is_empty() {
+                self.sync(window, cx);
+            }
         }
         let k_time = mtime(&crate::keys::path());
         if k_time.is_none() || k_time != self.watched.keys {
@@ -1494,11 +1498,14 @@ impl AppWindow {
                 t.view.update(cx, |v, _| v.blur());
             }
         }
-        // Every tab's terminals stay attached (only visible ones are drawn): tab
-        // switches are instant and kitty images survive, which a repaint can't bring back.
+        // Keeping hidden terminals attached preserves kitty images and avoids a
+        // replay on tab switches. Hidden remote streams can crowd out requests
+        // on the shared SSH connection, so let the person opt out of those.
+        let keep_remote = self.person.keep_hidden_remote_attached;
         for c in self.model.tabs() {
             for n in c.root.terminals() {
                 if let Some(a) = n.terminal()
+                    && (keep_remote || !a.contains('/') || displayed.contains(&n.id))
                     && !terms.iter().any(|(id, _)| *id == n.id)
                 {
                     terms.push((n.id.clone(), a.to_owned()));
@@ -6949,6 +6956,78 @@ mod tests {
         cx.update(|window, cx| view.update(cx, |this, cx| {
             assert!(this.focused_path(window, cx).contains("pane"));
         }));
+    }
+
+    #[test]
+    fn hidden_remote_tabs_detach_when_disabled() {
+        in_own_process("hidden_remote_streams");
+    }
+
+    #[gpui::test]
+    fn hidden_remote_streams(cx: &mut gpui::TestAppContext) {
+        use crate::model::Tab;
+        use serde_json::json;
+        use std::time::Duration;
+        if !running_alone("hidden_remote_streams") {
+            return;
+        }
+        // Observe attach RPCs and stream closes at the fake core boundary.
+        let (sent, received) = std::sync::mpsc::channel();
+        let core = crate::hc::answering_frames(move |channel, kind, req| {
+            if req["method"] == "terminal.attach" {
+                let channel = req["id"].as_u64().unwrap() as u32;
+                sent.send((Some(req["params"]["terminal"].as_str().unwrap().to_owned()), channel)).unwrap();
+                json!({"channel": channel})
+            } else if req["method"] == "machine.list" {
+                json!({"machines": [{"name":"test-host", "state":"connected"}]})
+            } else {
+                if kind == crate::hc::CLOSE {
+                    let _ = sent.send((None, channel));
+                }
+                json!({})
+            }
+        });
+        let (view, cx) = open_window_on(cx, core.clone(), "unused", "", json!({
+            "id":"main", "type":"block", "content":{"tab":"active"}
+        }));
+        cx.run_until_parked();
+        let streams = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+            // The reply drains earlier frames before we read the observation channel.
+            core.call("server.status", json!({})).unwrap();
+            received.try_iter().collect::<Vec<_>>()
+        };
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.model.add_space("sp1", "local", "", Tab::new("tb1", "", "p1", "t1"));
+            this.model.add_space_unshown("test-host/sp2", "remote", "", Tab::new("test-host/tb2", "", "test-host/p2", "test-host/t2"));
+            this.model.space_mut("test-host/sp2").unwrap().machine = Some("test-host".into());
+            this.sync(window, cx);
+        }));
+        let mut attached = streams(cx);
+        attached.sort();
+        assert_eq!(attached.len(), 2, "by default both terminals attach");
+        assert_eq!(attached[0].0.as_deref(), Some("t1"));
+        assert_eq!(attached[1].0.as_deref(), Some("test-host/t2"));
+        std::fs::write(crate::settings::path(), r#"{"keep_hidden_remote_attached":false}"#).unwrap();
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.files_changed(vec!["settings.json".into()], window, cx);
+        }));
+        assert_eq!(streams(cx), [(None, attached[1].1)], "only the hidden remote stream closes");
+
+        let select = |tab: &str, cx: &mut gpui::VisualTestContext| cx.update(|window, cx| view.update(cx, |this, cx| {
+            assert!(this.model.select_tab(tab));
+            this.sync(window, cx);
+        }));
+        select("test-host/tb2", cx);
+        let reopened = streams(cx);
+        assert_eq!(reopened.len(), 1, "showing the remote tab attaches once; the hidden local tab stays attached");
+        assert_eq!(reopened[0].0.as_deref(), Some("test-host/t2"));
+        select("test-host/tb2", cx);
+        assert!(streams(cx).is_empty(), "syncing again must not attach twice");
+        select("tb1", cx);
+        assert_eq!(streams(cx), [(None, reopened[0].1)], "hiding it again closes only the remote stream");
     }
 
     fn adoption_window(cx: &mut gpui::TestAppContext) -> (gpui::Entity<super::AppWindow>, &mut gpui::VisualTestContext, serde_json::Value, std::sync::mpsc::Receiver<serde_json::Value>) {
