@@ -35,7 +35,7 @@ jobs:
         run: |
           scripts/ci-apt pkg-config clang libclang-dev libxcb1-dev libxkbcommon-dev \
             libxkbcommon-x11-dev libwayland-dev libvulkan-dev mesa-vulkan-drivers \
-            libfontconfig-dev libfreetype-dev fonts-dejavu weston xwayland xclip \
+            libfontconfig-dev libfreetype-dev fonts-dejavu weston xwayland xserver-xephyr openbox xclip \
             python3-xlib python3-pil openssh-server iproute2 iputils-ping ethtool
           install -dm700 "$XDG_RUNTIME_DIR"
           mkdir results
@@ -45,11 +45,7 @@ jobs:
           (cd live-core && cargo build --locked --bin herdr-core)
           sudo install live-core/target/debug/herdr-core /usr/local/bin/herdr-core
           sudo ln -s /usr/local/bin/herdr-core /usr/local/bin/hc
-          # Keep the app like CI, but avoid debug PNG compression dominating render readback.
-          cargo build --locked --config 'profile.dev.package."*".opt-level=0' \
-            --config 'profile.dev.package.png.opt-level=2' --config 'profile.dev.package.fdeflate.opt-level=2' \
-            --config 'profile.dev.package.flate2.opt-level=2' --config 'profile.dev.package.miniz_oxide.opt-level=2' \
-            --bin herdr-app
+          cargo build --locked --config 'profile.dev.package."*".opt-level=0' --bin herdr-app
           sha256sum "$HERDR_APP_BIN" /usr/local/bin/herdr-core | tee results/binaries.txt
           hc --version
       - name: Six writers, visible echo and tab restoration

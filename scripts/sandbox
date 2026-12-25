@@ -46,9 +46,26 @@ start_display() {
     local d
     d=$(grep -o 'xserver listening on display :[0-9]*' "$root/weston.log" 2>/dev/null | grep -o ':[0-9]*$' || true)
     if [[ -n $d ]]; then
-      echo "$d" >"$root/display"
-      export DISPLAY=$d
-      return 0
+      # Jammy's headless Weston 9 has no seat. Its Xwayland can host windows,
+      # but has no usable XTest keyboard and returns a black front buffer.
+      # Give the benchmark its own keyboard and framebuffer inside that display.
+      echo "$d" >"$root/outer-display"
+      DISPLAY=$d Xephyr -screen 1360x880 -noreset -nolisten tcp -displayfd 3 \
+        3>"$root/xephyr-display" >"$root/xephyr.log" 2>&1 </dev/null &
+      echo $! >"$root/xephyr-pid"
+      for _ in $(seq 100); do
+        if [[ -s $root/xephyr-display ]]; then
+          export DISPLAY=:$(<"$root/xephyr-display")
+          echo "$DISPLAY" >"$root/display"
+          openbox --sm-disable >"$root/wm.log" 2>&1 </dev/null &
+          echo $! >"$root/wm-pid"
+          sleep .5
+          return 0
+        fi
+        sleep .1
+      done
+      cat "$root/xephyr.log" >&2
+      return 1
     fi
     sleep 0.1
   done
@@ -94,7 +111,9 @@ case ${1:-} in
   down)
     stop_window
     hc server stop >/dev/null 2>&1 || true
-    if [[ -f $root/xpid ]]; then kill "$(cat "$root/xpid")" 2>/dev/null || true; fi
+    for pidfile in wm-pid xephyr-pid xpid; do
+      if [[ -f $root/$pidfile ]]; then kill "$(<"$root/$pidfile")" 2>/dev/null || true; fi
+    done
     rm -rf "$root"
     echo "sandbox $name is gone"
     ;;

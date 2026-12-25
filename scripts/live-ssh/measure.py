@@ -67,49 +67,35 @@ def window(w):
 
 class Screen:
     def __init__(self, home, out):
-        # Never use a default display. This number comes from the private Weston log.
+        # Never use a default display. Verify both ends of the sandbox chain.
+        outer = (home / 'outer-display').read_text().strip()
+        assert f'xserver listening on display {outer}' in (home / 'weston.log').read_text()
         display_id = (home / 'display').read_text().strip()
         assert display_id.startswith(':') and display_id[1:].isdigit()
-        assert f'xserver listening on display {display_id}' in (home / 'weston.log').read_text()
+        assert display_id != outer and display_id[1:] == (home / 'xephyr-display').read_text().strip()
         self.d = display.Display(display_id)
         self.win = wait(lambda: window(self.d.screen().root), 'no Herdr window')
+        wait(lambda: self.win.get_attributes().map_state == X.IsViewable, 'Herdr did not map')
         self.out = out
         self.display_id = display_id
         self.home = home
-        # Activate the Xwayland virtual device as scripts/sandbox-input.py does.
+        # Activate the XTest virtual device as scripts/sandbox-input.py does.
         xtest.fake_input(self.d, X.MotionNotify, x=0, y=0)
         self.d.sync()
         time.sleep(.2)
         self.win.set_input_focus(X.RevertToParent, X.CurrentTime)
         self.d.sync()
         time.sleep(1)
-        self.mode = 'window'
-        if not self.shot().getbbox():
-            # A redirected Xwayland surface can return a black front buffer.
-            self.mode = 'composite'
-            try:
-                if not self.shot().getbbox():
-                    self.mode = 'app-shot'
-            except Exception as e:
-                print('No readable composite pixmap:', type(e).__name__)
-                self.mode = 'app-shot'
-        print('Pixel source:', self.mode)
+        self.mode = 'xephyr-window'
+        print('Pixel source:', self.mode, 'focus:', self.d.get_input_focus().focus == self.win)
         (out / 'pixel-source.txt').write_text(self.mode)
 
     def pixels(self, x, y, width, height):
-        drawable = self.win
-        if self.mode == 'composite':
-            drawable = self.win.composite_name_window_pixmap()
-        try:
-            return drawable.get_image(x, y, width, height, X.ZPixmap, 0xffffffff).data
-        finally:
-            if drawable is not self.win:
-                drawable.free()
+        return self.win.get_image(x, y, width, height, X.ZPixmap, 0xffffffff).data
 
     def shot(self, name=None):
         if self.mode == 'app-shot':
-            # Last resort on a black X server. This measures GPUI render + PNG
-            # readback (an upper bound), NOT presentation. Never mix the two.
+            # Failure diagnostic only. Do not force a redraw during timing.
             path = self.home / 'capture.png'
             sp.run([os.environ['HERDR_APP_BIN'], 'shot', str(path)], check=True,
                    env=dict(os.environ, HERDR_APP_HOME=str(self.home / 'home')), stdout=sp.DEVNULL, timeout=30)
@@ -146,10 +132,7 @@ class Screen:
     def echo(self, xy, key):
         start = self.key(key)
         while True:
-            if self.mode == 'app-shot':
-                r, g, b = self.shot().getpixel(xy)
-            else:
-                b, g, r, _ = self.pixels(*xy, 1, 1)
+            b, g, r, _ = self.pixels(*xy, 1, 1)
             end = time.monotonic_ns()
             if (g - max(r, b) if key == 'a' else r - max(g, b)) > 190:
                 return start, end
@@ -316,7 +299,7 @@ def trial(tag, keep):
             if screen.mode != 'app-shot':
                 screen.mode = 'app-shot'
                 screen.shot('gpui-diagnostic')
-        for path in ['weston.log', 'app.log']:
+        for path in ['weston.log', 'xephyr.log', 'wm.log', 'app.log']:
             if (home / path).is_file():
                 print((home / path).read_text(errors='replace')[-1500:])
         raise
