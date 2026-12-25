@@ -39,33 +39,27 @@ start_display() {
   mkdir -p "$root"
   if [[ -f $root/xpid ]] && kill -0 "$(cat "$root/xpid")" 2>/dev/null; then return 0; fi
   rm -f "$root/weston.log" "$root/display"
-  weston --backend=headless-backend.so --use-pixman --idle-time=0 --xwayland --socket="herdr-app-$name" --width=1400 --height=900 \
+  # Weston 9's headless backend has no keyboard seat. Give Weston a private
+  # virtual screen, and send XTest input to the compositor, not the real host.
+  Xvfb -screen 0 1500x990x24 -noreset -nolisten tcp -displayfd 3 \
+    3>"$root/xvfb-display" >"$root/xvfb.log" 2>&1 </dev/null &
+  echo $! >"$root/xvfb-pid"
+  for _ in $(seq 100); do
+    [[ -s $root/xvfb-display ]] && break
+    sleep .1
+  done
+  [[ -s $root/xvfb-display ]] || { cat "$root/xvfb.log" >&2; return 1; }
+  export DISPLAY=:$(<"$root/xvfb-display")
+  weston --backend=x11-backend.so --use-pixman --idle-time=0 --xwayland --socket="herdr-app-$name" --width=1400 --height=900 \
     --log="$root/weston.log" >/dev/null 2>&1 &
   echo $! >"$root/xpid"
   for _ in $(seq 50); do
     local d
     d=$(grep -o 'xserver listening on display :[0-9]*' "$root/weston.log" 2>/dev/null | grep -o ':[0-9]*$' || true)
     if [[ -n $d ]]; then
-      # Jammy's headless Weston 9 has no seat. Its Xwayland can host windows,
-      # but has no usable XTest keyboard and returns a black front buffer.
-      # Give the benchmark its own keyboard and framebuffer inside that display.
-      echo "$d" >"$root/outer-display"
-      DISPLAY=$d Xephyr -screen 1360x880 -noreset -nolisten tcp -displayfd 3 \
-        3>"$root/xephyr-display" >"$root/xephyr.log" 2>&1 </dev/null &
-      echo $! >"$root/xephyr-pid"
-      for _ in $(seq 100); do
-        if [[ -s $root/xephyr-display ]]; then
-          export DISPLAY=:$(<"$root/xephyr-display")
-          echo "$DISPLAY" >"$root/display"
-          openbox --sm-disable >"$root/wm.log" 2>&1 </dev/null &
-          echo $! >"$root/wm-pid"
-          sleep .5
-          return 0
-        fi
-        sleep .1
-      done
-      cat "$root/xephyr.log" >&2
-      return 1
+      echo "$d" >"$root/display"
+      export DISPLAY=$d
+      return 0
     fi
     sleep 0.1
   done
@@ -93,7 +87,7 @@ start_window() {
     printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>%q\n' "$root/opened" >"$root/bin/$opener"
     chmod +x "$root/bin/$opener"
   done
-  PATH=$root/bin:$PATH WAYLAND_DISPLAY= setsid "$bin" >"$root/app.log" 2>&1 </dev/null &
+  PATH=$root/bin:$PATH WAYLAND_DISPLAY="herdr-app-$name" setsid "$bin" >"$root/app.log" 2>&1 </dev/null &
   echo $! >"$root/pid"
   for _ in $(seq 100); do
     "$bin" status >/dev/null 2>&1 && { echo "sandbox $name is up on $DISPLAY (log: $root/app.log)"; return 0; }
@@ -111,7 +105,7 @@ case ${1:-} in
   down)
     stop_window
     hc server stop >/dev/null 2>&1 || true
-    for pidfile in wm-pid xephyr-pid xpid; do
+    for pidfile in xpid xvfb-pid; do
       if [[ -f $root/$pidfile ]]; then kill "$(<"$root/$pidfile")" 2>/dev/null || true; fi
     done
     rm -rf "$root"

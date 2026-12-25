@@ -35,7 +35,7 @@ jobs:
         run: |
           scripts/ci-apt pkg-config clang libclang-dev libxcb1-dev libxkbcommon-dev \
             libxkbcommon-x11-dev libwayland-dev libvulkan-dev mesa-vulkan-drivers \
-            libfontconfig-dev libfreetype-dev fonts-dejavu weston xwayland xserver-xephyr openbox xclip \
+            libfontconfig-dev libfreetype-dev fonts-dejavu weston xwayland xvfb \
             python3-xlib python3-pil openssh-server iproute2 iputils-ping ethtool
           install -dm700 "$XDG_RUNTIME_DIR"
           mkdir results

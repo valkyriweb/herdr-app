@@ -57,36 +57,36 @@ def counters():
 
 
 def window(w):
-    if w.get_wm_name() == 'Herdr':
-        return w
+    # The only client on this Xvfb is Weston, running a single 1400x900 output.
     for child in w.query_tree().children:
-        found = window(child)
-        if found:
-            return found
+        if child.get_attributes().map_state == X.IsViewable:
+            g = child.get_geometry()
+            if g.width >= 1400 and g.height >= 900:
+                return child
 
 
 class Screen:
     def __init__(self, home, out):
         # Never use a default display. Verify both ends of the sandbox chain.
-        outer = (home / 'outer-display').read_text().strip()
-        assert f'xserver listening on display {outer}' in (home / 'weston.log').read_text()
-        display_id = (home / 'display').read_text().strip()
-        assert display_id.startswith(':') and display_id[1:].isdigit()
-        assert display_id != outer and display_id[1:] == (home / 'xephyr-display').read_text().strip()
+        inner = (home / 'display').read_text().strip()
+        assert f'xserver listening on display {inner}' in (home / 'weston.log').read_text()
+        display_id = ':' + (home / 'xvfb-display').read_text().strip()
+        assert display_id != inner and display_id[1:].isdigit()
         self.d = display.Display(display_id)
-        self.win = wait(lambda: window(self.d.screen().root), 'no Herdr window')
-        wait(lambda: self.win.get_attributes().map_state == X.IsViewable, 'Herdr did not map')
+        self.win = wait(lambda: window(self.d.screen().root), 'no nested Weston output')
         self.out = out
         self.display_id = display_id
         self.home = home
-        # Activate the XTest virtual device as scripts/sandbox-input.py does.
-        xtest.fake_input(self.d, X.MotionNotify, x=0, y=0)
-        self.d.sync()
-        time.sleep(.2)
         self.win.set_input_focus(X.RevertToParent, X.CurrentTime)
+        xtest.fake_input(self.d, X.MotionNotify, x=800, y=450)
         self.d.sync()
         time.sleep(1)
-        self.mode = 'xephyr-window'
+        # Give the running terminal focus through the compositor's real seat.
+        xtest.fake_input(self.d, X.ButtonPress, 1)
+        xtest.fake_input(self.d, X.ButtonRelease, 1)
+        self.d.sync()
+        time.sleep(.3)
+        self.mode = 'weston-output'
         print('Pixel source:', self.mode, 'focus:', self.d.get_input_focus().focus == self.win)
         (out / 'pixel-source.txt').write_text(self.mode)
 
@@ -140,13 +140,15 @@ class Screen:
                 raise RuntimeError(f'no visible echo for {key} at {xy}: rgb={r,g,b}')
             time.sleep(.003)
 
-    def text(self):
+    def text(self, path):
+        offset = path.stat().st_size if path.exists() else 0
         do('terminal.select_all')
         do('terminal.copy')
-        result = sp.run(['xclip', '-display', self.display_id, '-selection', 'clipboard', '-out'],
-                        timeout=5, text=True, capture_output=True)
         do('terminal.clear_selection')
-        return result.stdout.strip().splitlines()
+        do('terminal.paste')
+        self.key('z')
+        wait(lambda: path.exists() and path.read_bytes()[offset:].endswith(b'z'), 'no paste delimiter')
+        return path.read_bytes()[offset:-1].decode().strip().splitlines()
 
     def image(self, label):
         r, g, b = self.shot(label).split()
@@ -258,7 +260,7 @@ def trial(tag, keep):
                 lines = []
                 for _ in range(20):
                     time.sleep(.3)
-                    lines = screen.text()
+                    lines = screen.text(root / (role + '.paste'))
                     if end in lines:
                         break
                 (out / (role + '.txt')).write_text('\n'.join(lines))
@@ -277,7 +279,7 @@ def trial(tag, keep):
         if keep:
             select(last)
             time.sleep(.6)
-        screen.key('i')
+        screen.key('k')
         time.sleep(1)
         seen = screen.image('image-before')
         select(local)
@@ -299,7 +301,7 @@ def trial(tag, keep):
             if screen.mode != 'app-shot':
                 screen.mode = 'app-shot'
                 screen.shot('gpui-diagnostic')
-        for path in ['weston.log', 'xephyr.log', 'wm.log', 'app.log']:
+        for path in ['weston.log', 'xvfb.log', 'app.log']:
             if (home / path).is_file():
                 print((home / path).read_text(errors='replace')[-1500:])
         raise
