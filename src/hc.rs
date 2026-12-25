@@ -593,32 +593,45 @@ pub fn answering() -> (Arc<Core>, mpsc::Receiver<Value>) {
 
 #[cfg(test)]
 pub fn answering_with_terminals(terminals: HashMap<String, Value>) -> (Arc<Core>, mpsc::Receiver<Value>) {
-    let (writer, frames) = mpsc::channel::<Vec<u8>>();
     let (runs_tx, runs) = mpsc::channel();
+    let core = answering_frames(move |_, _, req| {
+        if req["method"] == "terminal.run" {
+            let _ = runs_tx.send(req["params"]["argv"].clone());
+            json!({ "address": format!("t{}", 100 + req["id"].as_u64().unwrap()) })
+        } else if req["method"] == "terminal.get" {
+            req["params"]["terminal"].as_str().and_then(|t| terminals.get(t)).cloned().unwrap_or_else(|| json!({}))
+        } else {
+            json!({})
+        }
+    });
+    (core, runs)
+}
+
+/// Test core: the callback gets the RPC request or the stream frame's byte array.
+#[cfg(test)]
+pub fn answering_frames(mut answer: impl FnMut(u32, u8, Value) -> Value + Send + 'static) -> Arc<Core> {
+    let (writer, frames) = mpsc::channel::<Vec<u8>>();
     let (lost_tx, lost) = async_channel::bounded(1);
     std::mem::forget(lost_tx);
     let routes = Arc::new(Mutex::new(Routes::default()));
     let replies = routes.clone();
     std::thread::spawn(move || {
-        for (n, frame) in frames.into_iter().enumerate() {
-            let Some(Ok(req)) = frame.get(HEADER..).map(serde_json::from_slice::<Value>) else { continue };
-            let result = if req["method"] == "terminal.run" {
-                let _ = runs_tx.send(req["params"]["argv"].clone());
-                json!({ "address": format!("t{}", 100 + n) })
-            } else if req["method"] == "terminal.get" {
-                req["params"]["terminal"].as_str().and_then(|t| terminals.get(t)).cloned().unwrap_or_else(|| json!({}))
-            } else {
-                json!({})
-            };
-            let id = req["id"].as_u64().unwrap_or_default();
+        for frame in frames {
+            let Some((channel, kind, bytes)) = read_frame(&mut frame.as_slice()) else { continue };
+            if channel != 0 {
+                answer(channel, kind, json!(bytes));
+                continue;
+            }
+            let Ok(req) = serde_json::from_slice::<Value>(&bytes) else { continue };
+            let id = req["id"].as_u64().unwrap();
+            let result = answer(channel, kind, req);
             if let Some(tx) = replies.lock().unwrap().replies.remove(&id) {
                 let _ = tx.send(Ok(result));
             }
         }
     });
     let child = std::process::Command::new(std::env::current_exe().unwrap()).arg("--help").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-    let core = Arc::new(Core { hello: Value::Null, writer, routes, next_id: AtomicU64::new(1), child: Mutex::new(child), lost });
-    (core, runs)
+    Arc::new(Core { hello: Value::Null, writer, routes, next_id: AtomicU64::new(1), child: Mutex::new(child), lost })
 }
 
 #[cfg(test)]

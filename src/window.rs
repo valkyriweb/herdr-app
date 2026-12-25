@@ -955,6 +955,7 @@ impl AppWindow {
     fn reload_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let s_time = mtime(&settings::path());
         if s_time.is_none() || s_time != self.watched.settings {
+            let keep_remote = self.person.keep_hidden_remote_attached;
             let loaded = settings::load_person();
             crate::telemetry::set_setting(settings::telemetry_setting(&loaded));
             match loaded {
@@ -966,6 +967,13 @@ impl AppWindow {
             }
             self.watched.settings = mtime(&settings::path());
             self.apply_look(window, cx);
+            if keep_remote != self.person.keep_hidden_remote_attached && !self.model.spaces.is_empty() {
+                if self.person.keep_hidden_remote_attached {
+                    // New hidden views haven't been sized, even if the window hasn't changed.
+                    self.hidden_fit = pane_size::HiddenFit::default();
+                }
+                self.sync(window, cx);
+            }
         }
         let k_time = mtime(&crate::keys::path());
         if k_time.is_none() || k_time != self.watched.keys {
@@ -1494,17 +1502,21 @@ impl AppWindow {
                 t.view.update(cx, |v, _| v.blur());
             }
         }
-        // Every tab's terminals stay attached (only visible ones are drawn): tab
-        // switches are instant and kitty images survive, which a repaint can't bring back.
+        // Keeping hidden terminals attached preserves kitty images and avoids a
+        // replay on tab switches. Hidden remote streams can crowd out requests
+        // on the shared SSH connection, so let the person opt out of those.
+        let keep_remote = self.person.keep_hidden_remote_attached;
         for c in self.model.tabs() {
             for n in c.root.terminals() {
                 if let Some(a) = n.terminal()
+                    && (keep_remote || !a.contains('/') || displayed.contains(&n.id))
                     && !terms.iter().any(|(id, _)| *id == n.id)
                 {
                     terms.push((n.id.clone(), a.to_owned()));
                 }
             }
         }
+        let no_dialog = !self.overlays.iter().any(|o| o.kind.modal_keys());
         let want_terms: HashSet<String> = terms.iter().map(|(id, _)| id.clone()).collect();
         for (id, address) in terms {
             if self.terms.get(&id).is_some_and(|t| t.address == address) {
@@ -1535,14 +1547,19 @@ impl AppWindow {
                 }
             });
             let focus = view.read(cx).focus_handle().clone();
+            // Replacing the terminal doesn't change the focused pane id below.
+            if no_dialog && displayed.contains(&id) && self.terms.get(&id).is_some_and(|t| t.focus.is_focused(window)) {
+                focus.focus(window, cx);
+            }
             if let Some(previous) = self.terms.insert(id, Term { view, address, focus, _sub: sub }) {
+                previous.view.update(cx, |v, _| v.detach());
                 self.publish_selection(&previous.address, window, cx);
             }
         }
         let gone: Vec<String> = self.terms.keys().filter(|id| !want_terms.contains(*id)).cloned().collect();
         for id in gone {
             if let Some(t) = self.terms.remove(&id) {
-                t.view.read(cx).detach();
+                t.view.update(cx, |v, _| v.detach());
                 self.publish_selection(&t.address, window, cx);
             }
         }
@@ -1591,7 +1608,6 @@ impl AppWindow {
         }
         self.synced_model_pane = model_pane;
         self.focused_pane = focused.clone();
-        let no_dialog = !self.overlays.iter().any(|o| o.kind.modal_keys());
         // The tab shown again (`layout.select` back from another stack child): its
         // focused pane gets the keyboard, which went to the window while it was hidden.
         let tab_shown = self.shows_tab();
@@ -6949,6 +6965,213 @@ mod tests {
         cx.update(|window, cx| view.update(cx, |this, cx| {
             assert!(this.focused_path(window, cx).contains("pane"));
         }));
+    }
+
+    #[test]
+    fn hidden_remote_tabs_detach_when_disabled() {
+        in_own_process("hidden_remote_streams");
+    }
+
+    #[gpui::test]
+    fn hidden_remote_streams(cx: &mut gpui::TestAppContext) {
+        use crate::model::Tab;
+        use serde_json::json;
+        use std::time::Duration;
+        if !running_alone("hidden_remote_streams") {
+            return;
+        }
+        // Observe attach RPCs and stream closes at the fake core boundary.
+        let (sent, received) = std::sync::mpsc::channel();
+        let core = crate::hc::answering_frames(move |channel, kind, req| {
+            if req["method"] == "terminal.attach" {
+                let channel = req["id"].as_u64().unwrap() as u32;
+                sent.send((Some(req["params"]["terminal"].as_str().unwrap().to_owned()), channel)).unwrap();
+                json!({"channel": channel})
+            } else if req["method"] == "machine.list" {
+                json!({"machines": [{"name":"test-host", "state":"connected"}]})
+            } else {
+                if kind == crate::hc::CLOSE {
+                    let _ = sent.send((None, channel));
+                }
+                json!({})
+            }
+        });
+        let (view, cx) = open_window_on(cx, core.clone(), "unused", "", json!({
+            "id":"main", "type":"block", "content":{"tab":"active"}
+        }));
+        cx.run_until_parked();
+        let streams = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+            // The reply drains earlier frames before we read the observation channel.
+            core.call("server.status", json!({})).unwrap();
+            received.try_iter().collect::<Vec<_>>()
+        };
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.model.add_space("sp1", "local", "", Tab::new("tb1", "", "p1", "t1"));
+            this.model.add_space_unshown("test-host/sp2", "remote", "", Tab::new("test-host/tb2", "", "test-host/p2", "test-host/t2"));
+            this.model.space_mut("test-host/sp2").unwrap().machine = Some("test-host".into());
+            this.sync(window, cx);
+        }));
+        // Only the initially hidden tab needs the unpainted-view deadline.
+        cx.executor().advance_clock(Duration::from_millis(100));
+        let mut attached = streams(cx);
+        attached.sort();
+        assert_eq!(attached.len(), 2, "by default both terminals attach");
+        assert_eq!(attached[0].0.as_deref(), Some("t1"));
+        assert_eq!(attached[1].0.as_deref(), Some("test-host/t2"));
+        let set_keep = |keep: bool, cx: &mut gpui::VisualTestContext| {
+            let path = crate::settings::path();
+            std::fs::write(&path, json!({"keep_hidden_remote_attached":keep}).to_string()).unwrap();
+            // Distinct even on filesystems with coarse write timestamps.
+            let stamp = std::time::UNIX_EPOCH + Duration::from_secs(if keep { 1_000_000_010 } else { 1_000_000_000 });
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(stamp).unwrap();
+            cx.update(|window, cx| view.update(cx, |this, cx| {
+                this.files_changed(vec!["settings.json".into()], window, cx);
+                assert_eq!(this.person.keep_hidden_remote_attached, keep);
+            }));
+        };
+        set_keep(false, cx);
+        assert_eq!(streams(cx), [(None, attached[1].1)], "only the hidden remote stream closes");
+
+        let select = |tab: &str, cx: &mut gpui::VisualTestContext| cx.update(|window, cx| view.update(cx, |this, cx| {
+            assert!(this.model.select_tab(tab));
+            this.sync(window, cx);
+        }));
+        select("test-host/tb2", cx);
+        let reopened = streams(cx);
+        assert_eq!(reopened.len(), 1, "showing the remote tab attaches once; the hidden local tab stays attached");
+        assert_eq!(reopened[0].0.as_deref(), Some("test-host/t2"));
+        select("test-host/tb2", cx);
+        assert!(streams(cx).is_empty(), "syncing again must not attach twice");
+        select("tb1", cx);
+        assert_eq!(streams(cx), [(None, reopened[0].1)], "hiding it again closes only the remote stream");
+
+        // Let the window settle without a hidden view. Enabling the setting must
+        // fit the new one even though the window geometry hasn't changed.
+        let settle = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.fit_hidden_tabs(window, cx);
+            this.fit_hidden_tabs(window, cx);
+        }));
+        settle(cx);
+        cx.update(|_, cx| view.update(cx, |this, _| {
+            this.live.insert("test-host/t2".into(), json!({"address":"test-host/t2", "cols":5, "rows":2}));
+        }));
+        set_keep(true, cx);
+        settle(cx);
+        let background = streams(cx);
+        assert_eq!(background.len(), 1, "opting back in attaches the hidden remote immediately");
+        assert_eq!(background[0].0.as_deref(), Some("test-host/t2"));
+        let original = cx.update(|window, cx| view.update(cx, |this, cx| {
+            let expected = this.shown_size(this.model.tab("test-host/tb2").unwrap(), "test-host/p2", window).unwrap();
+            assert_ne!(expected, (5, 2));
+            assert_eq!(this.terms["test-host/p2"].view.read(cx).dimensions(), expected);
+
+            // Show the agent alongside the active tab. Keep typing in the local
+            // pane: giving the agent the keyboard would select its tab on render.
+            let original = this.chrome.clone();
+            this.chrome = serde_json::from_value(json!({"id":"both", "type":"row", "children":[
+                {"id":"main", "type":"block", "content":{"tab":"active"}},
+                {"id":"agent", "type":"block", "content":{"agent":"focused"}}
+            ]})).unwrap();
+            this.agent = Some("test-host/t2".into());
+            this.sync(window, cx);
+            this.terms["p1"].focus.focus(window, cx);
+            original
+        }));
+        set_keep(false, cx);
+        assert!(streams(cx).is_empty(), "the agent block keeps the existing remote stream");
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            assert_eq!(this.model.active_tab().unwrap().id, "tb1");
+            assert_eq!(this.agent_view("agent", "test-host/t2").unwrap().address, "test-host/t2");
+            this.chrome = original;
+            this.sync(window, cx);
+            assert!(!this.shows_agent());
+        }));
+        assert_eq!(streams(cx), [(None, background[0].1)], "removing the agent block releases its stream");
+    }
+
+    #[test]
+    fn switching_and_replacing_a_focused_remote_pane() {
+        in_own_process("focused_remote_streams");
+    }
+
+    #[gpui::test]
+    fn focused_remote_streams(cx: &mut gpui::TestAppContext) {
+        use crate::hc::{CLOSE, FOCUS};
+        use crate::model::Tab;
+        use serde_json::json;
+        if !running_alone("focused_remote_streams") {
+            return;
+        }
+        let (started, attaches) = std::sync::mpsc::channel();
+        let (sent, frames) = std::sync::mpsc::channel();
+        let core = crate::hc::answering_frames(move |channel, kind, req| {
+            if req["method"] == "terminal.attach" {
+                let channel = req["id"].as_u64().unwrap() as u32;
+                started.send((req["params"]["terminal"].clone(), channel)).unwrap();
+                json!({"channel":channel})
+            } else {
+                if matches!(kind, CLOSE | FOCUS) {
+                    let _ = sent.send((channel, kind, req));
+                }
+                json!({})
+            }
+        });
+        let (view, cx) = open_window_on(cx, core.clone(), "unused", "", json!({
+            "id":"main", "type":"block", "content":{"tab":"active"}
+        }));
+        cx.run_until_parked();
+        let drain = || {
+            core.call("server.status", json!({})).unwrap();
+            frames.try_iter().collect::<Vec<_>>()
+        };
+        let retained = cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.person.keep_hidden_remote_attached = false;
+            this.model.add_space("host/s", "remote", "", Tab::new("host/a", "", "host/p", "host/t1"));
+            this.model.space_mut("host/s").unwrap().machine = Some("host".into());
+            this.model.add_tab_unselected("host/s", Tab::new("host/b", "", "host/q", "host/t2"));
+            this.sync(window, cx);
+            let pane = &this.terms["host/p"];
+            assert!(pane.focus.is_focused(window));
+            pane.view.clone()
+        }));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        // Stop after the background RPC, before the foreground reader can
+        // install its reply. Keep the old view alive like the IME handler does.
+        let (address, first) = loop {
+            if let Ok(attach) = attaches.try_recv() { break attach; }
+            assert!(cx.executor().tick(), "expected an in-flight attach");
+        };
+        assert_eq!(address, "host/t1");
+        assert!(drain().is_empty());
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            assert!(this.model.select_tab("host/b"));
+            this.sync(window, cx);
+        }));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        let (address, second) = attaches.try_recv().unwrap();
+        assert_eq!(address, "host/t2");
+        let mut observed = drain();
+        observed.sort_by_key(|f| f.0);
+        assert_eq!(observed, [(first, CLOSE, json!([])), (second, FOCUS, json!([1]))]);
+        drop(retained);
+
+        let replaced = cx.update(|window, cx| view.update(cx, |this, cx| {
+            let old = this.terms["host/q"].view.clone();
+            *this.model.tab_mut("host/b").unwrap() = Tab::new("host/b", "", "host/q", "host/t3");
+            this.sync(window, cx);
+            old
+        }));
+        assert_eq!(drain(), [(second, CLOSE, json!([]))], "replacement retires the stream before view drop");
+        drop(replaced);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        let (address, third) = attaches.try_recv().unwrap();
+        assert_eq!(address, "host/t3");
+        assert_eq!(drain(), [(third, FOCUS, json!([1]))], "the replacement inherits keyboard focus");
+        assert!(attaches.try_recv().is_err());
     }
 
     fn adoption_window(cx: &mut gpui::TestAppContext) -> (gpui::Entity<super::AppWindow>, &mut gpui::VisualTestContext, serde_json::Value, std::sync::mpsc::Receiver<serde_json::Value>) {

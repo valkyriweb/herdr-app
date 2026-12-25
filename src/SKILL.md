@@ -135,6 +135,9 @@ those files or the generated guide. The app rewrites them on start.
   scrolling, including mouse reports. Set them in settings.json or the
   layout's look; the layout wins.
 - Home defaults to `~/.config/herdr-app`; `HERDR_APP_HOME` selects another.
+- Set `keep_hidden_remote_attached` to `false` in settings.json to stop hidden
+  remote tabs streaming over SSH. Their programs keep running, and showing
+  the tab attaches again. Local tabs are unaffected. Default: `true`.
 - `worktrees.directory` in settings.json sets the shipped New worktree destination,
   e.g. `{"worktrees":{"directory":"~/Developer/worktrees"}}`. Default:
   `~/.herdr/worktrees`; checkouts use `<directory>/<repo>/<branch>` (slashes in
