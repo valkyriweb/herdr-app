@@ -32,6 +32,21 @@ if role in ('local', 'remote'):
         if key not in (b'a', b'b'):
             raise RuntimeError('unexpected input')
 
+if role in ('live', 'prior'):
+    # Identical transcripts. One is emitted on an attached tab, one before
+    # terminal.keep. Include a real empty row that must survive both paths.
+    record('.ready', os.getpid())
+    while role == 'live' and not (root / 'go').exists():
+        time.sleep(.02)
+    lines = ['BEGIN', *(f'row {i:03}' for i in range(1, 91)), 'END']
+    lines.insert(11, '')
+    emit(('\r\n'.join(lines) + '\r\n').encode())
+    record('.done', len(lines))
+    while data := os.read(0, 16384):
+        with (root / (role + '.paste')).open('ab') as f:
+            f.write(data)
+    sys.exit()
+
 emit(f'{role} BEGIN\r\n'.encode())
 record('.ready', os.getpid())
 while not (root / 'start').exists():

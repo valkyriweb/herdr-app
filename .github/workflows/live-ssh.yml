@@ -16,6 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          fetch-depth: 32
           submodules: true
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -40,16 +41,26 @@ jobs:
           install -dm700 "$XDG_RUNTIME_DIR"
           mkdir results
           bash scripts/live-ssh/setup.sh
-      - name: Build one app and one core for both users
+      - name: Build the same core and two instrumented app revisions
         run: |
           (cd live-core && cargo build --locked --bin herdr-core)
           sudo install live-core/target/debug/herdr-core /usr/local/bin/herdr-core
           sudo ln -s /usr/local/bin/herdr-core /usr/local/bin/hc
-          cargo build --locked --config 'profile.dev.package."*".opt-level=0' --bin herdr-app
-          sha256sum "$HERDR_APP_BIN" /usr/local/bin/herdr-core | tee results/binaries.txt
+          build_viewer() {
+            git diff --exit-code "$2" HEAD -- . ':!scripts' ':!.github' ':!src' ':!defaults'
+            git restore --source="$2" -- src defaults
+            git diff --exit-code "$2" -- src defaults
+            echo "$1 $2" >>results/revisions.txt
+            /usr/bin/python3 scripts/live-ssh/instrument.py
+            cargo build --locked --config 'profile.dev.package."*".opt-level=0' --bin herdr-app
+            cp "$HERDR_APP_BIN" "$RUNNER_TEMP/$1-app"
+          }
+          build_viewer master f7bc0f5c7dc57854ba607b8340865a97c6687966
+          build_viewer pr5 0146d43fb39c8403527716fba353d31674f06379
+          sha256sum "$RUNNER_TEMP"/{master,pr5}-app /usr/local/bin/herdr-core | tee results/binaries.txt
           hc --version
-      - name: Six writers, visible echo and tab restoration
-        run: /usr/bin/python3 -u scripts/live-ssh/measure.py
+      - name: Compare first attach, live output and five returns on each revision
+        run: /usr/bin/python3 -u scripts/live-ssh/replay.py
       - name: Remove private link and temporary keys
         if: always()
         run: |

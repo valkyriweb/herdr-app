@@ -198,7 +198,7 @@ def measure(screen, xy, root, writers, out):
     wait(lambda: all((root / (w + '.done')).exists() for w in writers), 'writer stalled')
 
 
-def trial(tag, keep):
+def trial(tag, keep, probe=None):
     print('START', tag)
     out = results / tag
     out.mkdir()
@@ -213,7 +213,8 @@ def trial(tag, keep):
     config.mkdir(parents=True)
     (config / 'shared.json').write_text(json.dumps({'frame.welcomed': True, 'layout': 'main'}))
     (config / 'settings.json').write_text(json.dumps({
-        'telemetry': False, 'keep_hidden_remote_attached': keep,
+        'telemetry': False,
+        **({'keep_hidden_remote_attached': keep} if keep is not None else {}),
         'core': str(Path(__file__).with_name('observe.py').resolve())}))
     screen = None
     try:
@@ -233,6 +234,9 @@ def trial(tag, keep):
 
         def counts():
             return Counter(log.read_text().splitlines())
+
+        if probe is not None:
+            return probe(root, out, screen, local, cmd, counts)
 
         print('Starting remote writers')
         writers = {}
@@ -324,23 +328,24 @@ def trial(tag, keep):
         sp.run(['ssh', 'livebox', f'HC_SESSION={tag} /usr/local/bin/hc server stop'], timeout=30)
 
 
-failed = []
-for profile in ('delay', 'limited'):
-    for prefix, dev in [(['sudo'], 'benchlink'), (['sudo', 'ip', 'netns', 'exec', 'benchbox'], 'peer0')]:
-        rate = ['rate', '2mbit'] if profile == 'limited' else []
-        sp.run([*prefix, 'tc', 'qdisc', 'replace', 'dev', dev, 'root', 'netem', 'delay', '80ms', *rate], check=True)
-        sp.run([*prefix, 'tc', 'qdisc', 'show', 'dev', dev], check=True)
-    for round_id in range(1, 4):
-        for keep in ([True, False] if round_id % 2 else [False, True]):
-            tag = f'{profile}{round_id}-{str(keep).lower()}'
-            try:
-                trial(tag, keep)
-            except Exception:
-                # A restoration failure is a failed job, but should not prevent
-                # the remaining independent trials from collecting their data.
-                if not (results / tag / 'measurement.json').exists():
-                    raise
-                traceback.print_exc()
-                failed.append(tag)
-if failed:
-    raise RuntimeError(f'behavior failures: {failed}')
+if __name__ == '__main__':
+    failed = []
+    for profile in ('delay', 'limited'):
+        for prefix, dev in [(['sudo'], 'benchlink'), (['sudo', 'ip', 'netns', 'exec', 'benchbox'], 'peer0')]:
+            rate = ['rate', '2mbit'] if profile == 'limited' else []
+            sp.run([*prefix, 'tc', 'qdisc', 'replace', 'dev', dev, 'root', 'netem', 'delay', '80ms', *rate], check=True)
+            sp.run([*prefix, 'tc', 'qdisc', 'show', 'dev', dev], check=True)
+        for round_id in range(1, 4):
+            for keep in ([True, False] if round_id % 2 else [False, True]):
+                tag = f'{profile}{round_id}-{str(keep).lower()}'
+                try:
+                    trial(tag, keep)
+                except Exception:
+                    # A restoration failure is a failed job, but should not prevent
+                    # the remaining independent trials from collecting their data.
+                    if not (results / tag / 'measurement.json').exists():
+                        raise
+                    traceback.print_exc()
+                    failed.append(tag)
+    if failed:
+        raise RuntimeError(f'behavior failures: {failed}')
