@@ -191,6 +191,8 @@ def trial(tag, keep):
         'core': str(Path(__file__).with_name('observe.py').resolve())}))
     screen = None
     try:
+        # Use the same peer-owned paths at startup, on machine add, and at shutdown.
+        sp.run(['ssh', 'livebox', f'HC_SESSION={tag} /usr/local/bin/hc server start'], check=True, timeout=30)
         sandbox('hc', 'machine', 'add', 'livebox', '--name', 'box', '--session', tag, '--json')
         sandbox('up')
         cmd = ['/usr/local/bin/live-workload', str(root)]
@@ -279,8 +281,7 @@ def trial(tag, keep):
         if screen:
             screen.d.close()
         sandbox('down')
-        sp.run(['sudo', 'ip', 'netns', 'exec', 'benchbox', 'sudo', '-Hu', 'benchpeer',
-                'env', 'HC_SESSION=' + tag, '/usr/local/bin/hc', 'server', 'stop'], timeout=20)
+        sp.run(['ssh', 'livebox', f'HC_SESSION={tag} /usr/local/bin/hc server stop'], timeout=30)
 
 
 for profile in ('delay', 'limited'):

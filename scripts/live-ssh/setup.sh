@@ -18,7 +18,9 @@ ping -c 3 192.0.2.2 | tee results/ping.txt
 
 sudo useradd --create-home --shell /bin/bash benchpeer
 sudo install -d /run/sshd
-sudo install -d -m700 -o benchpeer -g benchpeer /home/benchpeer/.ssh
+# Do not inherit the runner's runtime directory or rely on a login manager.
+# With private XDG paths hc starts directly inside the network namespace.
+sudo install -d -m700 -o benchpeer -g benchpeer /home/benchpeer/{.ssh,run,state,config}
 mkdir -p ~/.ssh
 chmod 700 ~/.ssh
 ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/live-bench
@@ -40,7 +42,14 @@ EOF
 chmod 600 ~/.ssh/config
 "${ns[@]}" /usr/sbin/sshd -f /dev/null -h "$RUNNER_TEMP/live-host" \
   -o ListenAddress=192.0.2.2 -o PidFile=/run/live-sshd.pid -o AllowUsers=benchpeer \
+  -o 'SetEnv=XDG_RUNTIME_DIR=/home/benchpeer/run XDG_STATE_HOME=/home/benchpeer/state XDG_CONFIG_HOME=/home/benchpeer/config' \
   -o UsePAM=yes -o AuthenticationMethods=publickey -o PasswordAuthentication=no
-ssh livebox 'test "$(id -un)" = benchpeer'
+ssh livebox 'set -eu
+  test "$(id -un)" = benchpeer
+  test "$HOME" = /home/benchpeer
+  test "$XDG_RUNTIME_DIR" = "$HOME/run"
+  test "$XDG_STATE_HOME" = "$HOME/state"
+  mkdir -m 700 "$XDG_RUNTIME_DIR/herdr-core" "$XDG_STATE_HOME/herdr-core"
+  test -w "$XDG_CONFIG_HOME"'
 sudo install -m755 scripts/live-ssh/workload.py /usr/local/bin/live-workload
 chmod +x scripts/live-ssh/observe.py
