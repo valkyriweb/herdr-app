@@ -252,37 +252,42 @@ def trial(tag, keep):
         initial = counts()
         measure(screen, xy, root, writers, out)
         assert counts() == initial, 'unexpected attach during steady state'
+        # Apply the same strict comparison to live and replayed tabs. Complete
+        # the local, image and attach checks even if a text comparison fails.
         restored = {}
-        if not keep:
-            for role, tab in writers.items():
-                n = int((root / (role + '.done')).read_text())
-                assert 100 < n < 1950, f'{n} lines outside replay test range'
-                select(tab)
-                wait(lambda: counts()[tab['terminal']] > initial[tab['terminal']], 'no reattach request')
-                time.sleep(.65)  # let the attach response and history arrive before using the PTY
-                end = f'{role} END {n}'
-                lines = []
-                for _ in range(20):
-                    time.sleep(.3)
-                    lines = screen.text(root / (role + '.paste'))
-                    if end in lines:
-                        break
-                (out / (role + '.txt')).write_text('\n'.join(lines))
-                screen.shot(role)
-                expected = [role + ' BEGIN', *(f'{role} {i:06}' for i in range(1, n + 1)), end]
-                assert lines == expected, (role, len(lines), len(expected), lines[:2], lines[-2:])
-                restored[role] = n
-            time.sleep(.5)
-            final = counts()
-            for tab in writers.values():
-                addr = tab['terminal']
-                assert final[addr] - initial[addr] == 1, (addr, initial, final)
+        for role, tab in writers.items():
+            n = int((root / (role + '.done')).read_text())
+            assert 100 < n < 1950, f'{n} lines outside replay test range'
+            addr = tab['terminal']
+            snapshot = json.loads(sandbox('hc', 'read', addr, '--lines', '2000', '--json'))
+            core = snapshot['text'].strip().splitlines()
+            (out / (role + '-core.txt')).write_text('\n'.join(core))
+            select(tab)
+            if not keep:
+                wait(lambda: counts()[addr] > initial[addr], 'no reattach request')
+            time.sleep(.65)  # let the attach response and history arrive before using the PTY
+            end = f'{role} END {n}'
+            lines = []
+            for _ in range(20):
+                time.sleep(.3)
+                lines = screen.text(root / (role + '.paste'))
+                if end in lines:
+                    break
+            (out / (role + '.txt')).write_text('\n'.join(lines))
+            screen.shot(role)
+            expected = [role + ' BEGIN', *(f'{role} {i:06}' for i in range(1, n + 1)), end]
+            restored[role] = dict(rows=n, core_exact=core == expected, app_exact=lines == expected,
+                                  nonblank_exact=[s for s in lines if s] == expected,
+                                  blank_rows=[i for i, s in enumerate(lines, 1) if not s],
+                                  tail_exact=lines[-40:] == expected[-40:])
+        time.sleep(.5)
+        final = counts()
+        for role, tab in writers.items():
+            addr = tab['terminal']
+            restored[role]['new_attaches'] = final[addr] - initial[addr]
 
         # Non-gating image observation: compare the same last tab before and after a switch.
         last = writers['writer5']
-        if keep:
-            select(last)
-            time.sleep(.6)
         screen.key('k')
         time.sleep(1)
         seen = screen.image('image-before')
@@ -298,7 +303,10 @@ def trial(tag, keep):
         image = ('kept' if retained else 'lost') if seen else 'not rendered initially'
         behavior = dict(restored=restored, local='pass', image=image, initial=initial, final=counts())
         (out / 'behavior.json').write_text(json.dumps(behavior, indent=2))
-        print('PASS', tag, 'restored rows', restored, 'local OK; image:', image)
+        print('CHECKS', tag, json.dumps(restored), 'local OK; image:', image)
+        assert all(r['new_attaches'] == (0 if keep else 1) for r in restored.values()), 'wrong attach count'
+        assert all(r['core_exact'] for r in restored.values()), 'core differs from program output'
+        assert all(r['app_exact'] for r in restored.values()), 'app differs from program output'
     except Exception:
         if screen:
             screen.shot('failure')
