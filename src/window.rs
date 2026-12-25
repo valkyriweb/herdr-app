@@ -1543,13 +1543,14 @@ impl AppWindow {
             });
             let focus = view.read(cx).focus_handle().clone();
             if let Some(previous) = self.terms.insert(id, Term { view, address, focus, _sub: sub }) {
+                previous.view.update(cx, |v, _| v.detach());
                 self.publish_selection(&previous.address, window, cx);
             }
         }
         let gone: Vec<String> = self.terms.keys().filter(|id| !want_terms.contains(*id)).cloned().collect();
         for id in gone {
             if let Some(t) = self.terms.remove(&id) {
-                t.view.read(cx).detach();
+                t.view.update(cx, |v, _| v.detach());
                 self.publish_selection(&t.address, window, cx);
             }
         }

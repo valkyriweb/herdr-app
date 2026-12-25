@@ -190,7 +190,7 @@ pub struct TerminalView {
     /// Last observed distance; output only publishes transitions to/from the end.
     published_from_bottom: Option<u64>,
     _render_hold: Option<(Instant, Task<()>)>,
-    _reader: Option<Task<()>>,
+    reader: Option<Task<()>>,
 }
 
 thread_local! {
@@ -312,6 +312,12 @@ impl Drop for PendingAttach {
     }
 }
 
+impl Drop for TerminalView {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+
 impl TerminalView {
     /// Waits for pane layout before replay, bounded so an unpainted view still attaches.
     pub fn attach(core: Arc<Core>, address: String, size_hint: (u16, u16), cx: &mut Context<Self>) -> Self {
@@ -366,7 +372,7 @@ impl TerminalView {
             attach_deadline,
             published_from_bottom: None,
             _render_hold: None,
-            _reader: None,
+            reader: None,
         };
         view.connect(core, cx);
         view
@@ -391,6 +397,7 @@ impl TerminalView {
     /// Attaches off the UI thread: a terminal on a machine still dialing can
     /// take seconds, and the window must keep drawing meanwhile.
     fn connect(&mut self, core: Arc<Core>, cx: &mut Context<Self>) {
+        self.detach();
         self._render_hold = None;
         let fit_ready = {
             let mut g = self.grid.borrow_mut();
@@ -405,7 +412,6 @@ impl TerminalView {
             g.vt_cell = cell;
             g.told_display = None;
             g.core = core.clone();
-            g.channel = None;
             if g.attach_ready {
                 None
             } else {
@@ -417,8 +423,7 @@ impl TerminalView {
         self.selection_changed(cx);
         let address = self.address.clone();
         let deadline = cx.background_executor().timer(self.attach_deadline.saturating_duration_since(cx.background_executor().now()));
-        // Replacing the task drops an attach still in flight for an older connection.
-        self._reader = Some(cx.spawn(async move |this, cx| {
+        self.reader = Some(cx.spawn(async move |this, cx| {
             if let Some(ready) = fit_ready {
                 let mut ready = std::pin::pin!(ready.recv());
                 let mut deadline = std::pin::pin!(deadline);
@@ -490,6 +495,10 @@ impl TerminalView {
                     return None;
                 }
                 g.channel = Some(attached.channel);
+                // The first render can record focus before there's a channel to tell.
+                if self.was_focused {
+                    g.core.focus(attached.channel, true);
+                }
                 // The theme or cell may have changed while the attach was in flight.
                 let cell = device_cell(g.cell, g.scale);
                 g.refresh_theme(&vt::theme(), cell);
@@ -566,9 +575,12 @@ impl TerminalView {
             && self.search_input.as_ref().is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
     }
 
-    pub fn detach(&self) {
-        let g = self.grid.borrow();
-        if let Some(ch) = g.channel {
+    pub fn detach(&mut self) {
+        // A frame's input handler can outlive the slot. Cancel the reader so a
+        // late reply stays with PendingAttach instead of reaching this view.
+        self.reader = None;
+        let mut g = self.grid.borrow_mut();
+        if let Some(ch) = g.channel.take() {
             g.core.detach(ch);
         }
     }
@@ -2911,6 +2923,34 @@ mod tests {
             assert!(terminal.lost, "an unpainted view must not wait forever");
             assert_eq!(terminal.dimensions(), (120, 40));
         });
+    }
+
+    #[gpui::test]
+    fn reconnect_and_view_drop_each_close_their_own_stream_once(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+
+        let (closed, closes) = std::sync::mpsc::channel();
+        let core = crate::hc::answering_frames(move |channel, kind, req| {
+            if kind == crate::hc::CLOSE {
+                closed.send(channel).unwrap();
+            }
+            json!({"channel": req["id"]})
+        });
+        let terminal = cx.new(|cx| super::TerminalView::attach(core.clone(), "remote/t1".into(), (40, 5), cx));
+        terminal.update(cx, |v, _| v.fit(40, 5, size(px(8.), px(18.)), 1.));
+        cx.run_until_parked();
+        // Canvas closures can still hold the grid after GPUI releases the view.
+        let grid = terminal.read_with(cx, |v, _| v.grid.clone());
+        let first = grid.borrow().channel.unwrap();
+        terminal.update(cx, |v, cx| v.reattach(core.clone(), cx));
+        cx.run_until_parked();
+        let second = grid.borrow().channel.unwrap();
+        assert_ne!(first, second);
+        cx.update(|_| drop(terminal));
+        cx.run_until_parked();
+        core.call("server.status", json!({})).unwrap();
+        assert_eq!(closes.try_iter().collect::<Vec<_>>(), [first, second]);
+        assert!(grid.borrow().channel.is_none());
     }
 
     #[gpui::test]
