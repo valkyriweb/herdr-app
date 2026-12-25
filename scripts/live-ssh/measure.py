@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess as sp
 import time
+import traceback
 
 from PIL import Image, ImageChops
 from Xlib import X, XK, display
@@ -42,7 +43,10 @@ def do(action, **params):
         try:
             return json.loads(sandbox('do', action, json.dumps(params)))
         except sp.CalledProcessError as error:
-            if 'unavailable' not in error.output or attempt == 49:
+            # require_document rejects space.new before spawning anything while
+            # the first remote layout is loading. Never retry a timed-out spawn.
+            pending = ('layout is unavailable', 'box is connecting', 'Herdr has no machine called box')
+            if action != 'space.new' or attempt == 49 or not any(s in error.output for s in pending):
                 raise RuntimeError(f'{action}: {error.output}') from error
             time.sleep(.2)
 
@@ -254,6 +258,8 @@ def trial(tag, keep):
                 n = int((root / (role + '.done')).read_text())
                 assert 100 < n < 1950, f'{n} lines outside replay test range'
                 select(tab)
+                wait(lambda: counts()[tab['terminal']] > initial[tab['terminal']], 'no reattach request')
+                time.sleep(.65)  # let the attach response and history arrive before using the PTY
                 end = f'{role} END {n}'
                 lines = []
                 for _ in range(20):
@@ -310,6 +316,7 @@ def trial(tag, keep):
         sp.run(['ssh', 'livebox', f'HC_SESSION={tag} /usr/local/bin/hc server stop'], timeout=30)
 
 
+failed = []
 for profile in ('delay', 'limited'):
     for prefix, dev in [(['sudo'], 'benchlink'), (['sudo', 'ip', 'netns', 'exec', 'benchbox'], 'peer0')]:
         rate = ['rate', '2mbit'] if profile == 'limited' else []
@@ -317,4 +324,15 @@ for profile in ('delay', 'limited'):
         sp.run([*prefix, 'tc', 'qdisc', 'show', 'dev', dev], check=True)
     for round_id in range(1, 4):
         for keep in ([True, False] if round_id % 2 else [False, True]):
-            trial(f'{profile}{round_id}-{str(keep).lower()}', keep)
+            tag = f'{profile}{round_id}-{str(keep).lower()}'
+            try:
+                trial(tag, keep)
+            except Exception:
+                # A restoration failure is a failed job, but should not prevent
+                # the remaining independent trials from collecting their data.
+                if not (results / tag / 'measurement.json').exists():
+                    raise
+                traceback.print_exc()
+                failed.append(tag)
+if failed:
+    raise RuntimeError(f'behavior failures: {failed}')
