@@ -7067,10 +7067,15 @@ mod tests {
             assert_ne!(expected, (5, 2));
             assert_eq!(this.terms["test-host/p2"].view.read(cx).dimensions(), expected);
 
-            // An agent block borrows the pane from the still-inactive remote tab.
-            this.chrome = serde_json::from_value(json!({"id":"agent", "type":"block", "content":{"agent":"focused"}})).unwrap();
+            // Show the agent alongside the active tab. Keep typing in the local
+            // pane: giving the agent the keyboard would select its tab on render.
+            this.chrome = serde_json::from_value(json!({"id":"both", "type":"row", "children":[
+                {"id":"main", "type":"block", "content":{"tab":"active"}},
+                {"id":"agent", "type":"block", "content":{"agent":"focused"}}
+            ]})).unwrap();
             this.agent = Some("test-host/t2".into());
             this.sync(window, cx);
+            this.terms["p1"].focus.focus(window, cx);
         }));
         set_keep(false, cx);
         assert!(streams(cx).is_empty(), "the agent block keeps the existing remote stream");
