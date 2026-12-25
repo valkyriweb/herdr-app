@@ -50,7 +50,10 @@ start_display() {
   done
   [[ -s $root/xvfb-display ]] || { cat "$root/xvfb.log" >&2; return 1; }
   export DISPLAY=:$(<"$root/xvfb-display")
-  weston --backend=x11-backend.so --use-pixman --idle-time=0 --xwayland --socket="herdr-app-$name" --width=1400 --height=900 \
+  # No panel launchers or other clients should take the benchmark's focus.
+  local shell=desktop-shell.so
+  if [[ -f /usr/lib/x86_64-linux-gnu/weston/kiosk-shell.so ]]; then shell=kiosk-shell.so; fi
+  weston --backend=x11-backend.so --shell="$shell" --use-pixman --idle-time=0 --xwayland --socket="herdr-app-$name" --width=1400 --height=900 \
     --log="$root/weston.log" >/dev/null 2>&1 &
   echo $! >"$root/xpid"
   for _ in $(seq 50); do

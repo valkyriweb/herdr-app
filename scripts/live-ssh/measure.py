@@ -77,15 +77,13 @@ class Screen:
         self.out = out
         self.display_id = display_id
         self.home = home
+        # Herdr is the only client and gets keyboard focus on map. A blind
+        # click can launch Weston's terminal before its pointer is initialized.
+        self.win.warp_pointer(800, 450)
         self.win.set_input_focus(X.RevertToParent, X.CurrentTime)
-        xtest.fake_input(self.d, X.MotionNotify, x=800, y=450)
         self.d.sync()
         time.sleep(1)
-        # Give the running terminal focus through the compositor's real seat.
-        xtest.fake_input(self.d, X.ButtonPress, 1)
-        xtest.fake_input(self.d, X.ButtonRelease, 1)
-        self.d.sync()
-        time.sleep(.3)
+        assert self.d.get_input_focus().focus == self.win
         self.mode = 'weston-output'
         print('Pixel source:', self.mode, 'focus:', self.d.get_input_focus().focus == self.win)
         (out / 'pixel-source.txt').write_text(self.mode)
