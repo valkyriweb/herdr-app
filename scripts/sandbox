@@ -39,7 +39,7 @@ start_display() {
   mkdir -p "$root"
   if [[ -f $root/xpid ]] && kill -0 "$(cat "$root/xpid")" 2>/dev/null; then return 0; fi
   rm -f "$root/weston.log" "$root/display"
-  weston --backend=headless-backend.so --xwayland --socket="herdr-app-$name" --width=1400 --height=900 \
+  weston --backend=headless-backend.so --use-pixman --idle-time=0 --xwayland --socket="herdr-app-$name" --width=1400 --height=900 \
     --log="$root/weston.log" >/dev/null 2>&1 &
   echo $! >"$root/xpid"
   for _ in $(seq 50); do

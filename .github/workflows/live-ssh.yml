@@ -45,7 +45,11 @@ jobs:
           (cd live-core && cargo build --locked --bin herdr-core)
           sudo install live-core/target/debug/herdr-core /usr/local/bin/herdr-core
           sudo ln -s /usr/local/bin/herdr-core /usr/local/bin/hc
-          cargo build --locked --config 'profile.dev.package."*".opt-level=0' --bin herdr-app
+          # Keep the app like CI, but avoid debug PNG compression dominating render readback.
+          cargo build --locked --config 'profile.dev.package."*".opt-level=0' \
+            --config 'profile.dev.package.png.opt-level=2' --config 'profile.dev.package.fdeflate.opt-level=2' \
+            --config 'profile.dev.package.flate2.opt-level=2' --config 'profile.dev.package.miniz_oxide.opt-level=2' \
+            --bin herdr-app
           sha256sum "$HERDR_APP_BIN" /usr/local/bin/herdr-core | tee results/binaries.txt
           hc --version
       - name: Six writers, visible echo and tab restoration

@@ -75,14 +75,50 @@ class Screen:
         self.win = wait(lambda: window(self.d.screen().root), 'no Herdr window')
         self.out = out
         self.display_id = display_id
+        self.home = home
+        # Activate the Xwayland virtual device as scripts/sandbox-input.py does.
+        xtest.fake_input(self.d, X.MotionNotify, x=0, y=0)
+        self.d.sync()
+        time.sleep(.2)
         self.win.set_input_focus(X.RevertToParent, X.CurrentTime)
         self.d.sync()
-        time.sleep(.3)
+        time.sleep(1)
+        self.mode = 'window'
+        if not self.shot().getbbox():
+            # A redirected Xwayland surface can return a black front buffer.
+            self.mode = 'composite'
+            try:
+                if not self.shot().getbbox():
+                    self.mode = 'app-shot'
+            except Exception as e:
+                print('No readable composite pixmap:', type(e).__name__)
+                self.mode = 'app-shot'
+        print('Pixel source:', self.mode)
+        (out / 'pixel-source.txt').write_text(self.mode)
+
+    def pixels(self, x, y, width, height):
+        drawable = self.win
+        if self.mode == 'composite':
+            drawable = self.win.composite_name_window_pixmap()
+        try:
+            return drawable.get_image(x, y, width, height, X.ZPixmap, 0xffffffff).data
+        finally:
+            if drawable is not self.win:
+                drawable.free()
 
     def shot(self, name=None):
-        g = self.win.get_geometry()
-        pixels = self.win.get_image(0, 0, g.width, g.height, X.ZPixmap, 0xffffffff)
-        image = Image.frombytes('RGB', (g.width, g.height), pixels.data, 'raw', 'BGRX')
+        if self.mode == 'app-shot':
+            # Last resort on a black X server. This measures GPUI render + PNG
+            # readback (an upper bound), NOT presentation. Never mix the two.
+            path = self.home / 'capture.png'
+            sp.run([os.environ['HERDR_APP_BIN'], 'shot', str(path)], check=True,
+                   env=dict(os.environ, HERDR_APP_HOME=str(self.home / 'home')), stdout=sp.DEVNULL, timeout=30)
+            with Image.open(path) as png:
+                image = png.convert('RGB')
+        else:
+            g = self.win.get_geometry()
+            pixels = self.pixels(0, 0, g.width, g.height)
+            image = Image.frombytes('RGB', (g.width, g.height), pixels, 'raw', 'BGRX')
         if name:
             image.save(self.out / (name + '.png'))
         return image
@@ -110,7 +146,10 @@ class Screen:
     def echo(self, xy, key):
         start = self.key(key)
         while True:
-            b, g, r, _ = self.win.get_image(*xy, 1, 1, X.ZPixmap, 0xffffffff).data
+            if self.mode == 'app-shot':
+                r, g, b = self.shot().getpixel(xy)
+            else:
+                b, g, r, _ = self.pixels(*xy, 1, 1)
             end = time.monotonic_ns()
             if (g - max(r, b) if key == 'a' else r - max(g, b)) > 190:
                 return start, end
@@ -162,7 +201,7 @@ def measure(screen, xy, root, writers, out):
     (root / 'stop').touch()
     screen.shot('visible')
     rates = [round((b - a) / duration) for a, b in zip(before, after)]
-    stats = dict(n=len(samples), seconds=duration, rx_Bps=rates[0], tx_Bps=rates[1],
+    stats = dict(n=len(samples), source=screen.mode, seconds=duration, rx_Bps=rates[0], tx_Bps=rates[1],
                  total_Bps=sum(rates), progress=milestones)
     for p in (50, 95, 100):
         stats[f'p{p}'] = round(sorted(samples)[math.ceil(len(samples) * p / 100) - 1], 2)
@@ -192,7 +231,8 @@ def trial(tag, keep):
     screen = None
     try:
         # Use the same peer-owned paths at startup, on machine add, and at shutdown.
-        sp.run(['ssh', 'livebox', f'HC_SESSION={tag} /usr/local/bin/hc server start'], check=True, timeout=30)
+        sp.run(['ssh', 'livebox', f'HC_SESSION={tag} /usr/local/bin/hc server start'],
+               check=True, timeout=30, stdout=sp.DEVNULL)
         sandbox('hc', 'machine', 'add', 'livebox', '--name', 'box', '--session', tag, '--json')
         sandbox('up')
         cmd = ['/usr/local/bin/live-workload', str(root)]
@@ -273,6 +313,9 @@ def trial(tag, keep):
     except Exception:
         if screen:
             screen.shot('failure')
+            if screen.mode != 'app-shot':
+                screen.mode = 'app-shot'
+                screen.shot('gpui-diagnostic')
         for path in ['weston.log', 'app.log']:
             if (home / path).is_file():
                 print((home / path).read_text(errors='replace')[-1500:])
