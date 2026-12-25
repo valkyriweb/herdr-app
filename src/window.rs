@@ -7062,13 +7062,14 @@ mod tests {
         let background = streams(cx);
         assert_eq!(background.len(), 1, "opting back in attaches the hidden remote immediately");
         assert_eq!(background[0].0.as_deref(), Some("test-host/t2"));
-        cx.update(|window, cx| view.update(cx, |this, cx| {
+        let original = cx.update(|window, cx| view.update(cx, |this, cx| {
             let expected = this.shown_size(this.model.tab("test-host/tb2").unwrap(), "test-host/p2", window).unwrap();
             assert_ne!(expected, (5, 2));
             assert_eq!(this.terms["test-host/p2"].view.read(cx).dimensions(), expected);
 
             // Show the agent alongside the active tab. Keep typing in the local
             // pane: giving the agent the keyboard would select its tab on render.
+            let original = this.chrome.clone();
             this.chrome = serde_json::from_value(json!({"id":"both", "type":"row", "children":[
                 {"id":"main", "type":"block", "content":{"tab":"active"}},
                 {"id":"agent", "type":"block", "content":{"agent":"focused"}}
@@ -7076,14 +7077,16 @@ mod tests {
             this.agent = Some("test-host/t2".into());
             this.sync(window, cx);
             this.terms["p1"].focus.focus(window, cx);
+            original
         }));
         set_keep(false, cx);
         assert!(streams(cx).is_empty(), "the agent block keeps the existing remote stream");
         cx.update(|window, cx| view.update(cx, |this, cx| {
             assert_eq!(this.model.active_tab().unwrap().id, "tb1");
             assert_eq!(this.agent_view("agent", "test-host/t2").unwrap().address, "test-host/t2");
-            this.chrome = this.file_chrome.clone();
+            this.chrome = original;
             this.sync(window, cx);
+            assert!(!this.shows_agent());
         }));
         assert_eq!(streams(cx), [(None, background[0].1)], "removing the agent block releases its stream");
     }
