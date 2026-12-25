@@ -607,7 +607,7 @@ pub fn answering_with_terminals(terminals: HashMap<String, Value>) -> (Arc<Core>
     (core, runs)
 }
 
-/// Test core that can answer RPCs and observe frames on stream channels.
+/// Test core: the callback gets the RPC request or the stream frame's byte array.
 #[cfg(test)]
 pub fn answering_frames(mut answer: impl FnMut(u32, u8, Value) -> Value + Send + 'static) -> Arc<Core> {
     let (writer, frames) = mpsc::channel::<Vec<u8>>();
@@ -619,7 +619,7 @@ pub fn answering_frames(mut answer: impl FnMut(u32, u8, Value) -> Value + Send +
         for frame in frames {
             let Some((channel, kind, bytes)) = read_frame(&mut frame.as_slice()) else { continue };
             if channel != 0 {
-                answer(channel, kind, Value::Null);
+                answer(channel, kind, json!(bytes));
                 continue;
             }
             let Ok(req) = serde_json::from_slice::<Value>(&bytes) else { continue };
